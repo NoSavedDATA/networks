@@ -6,7 +6,6 @@ class Conv2d
 	gpu_tensor w
 	conv2d conv
 	int padding, stride, ks, m, n
-	bool training
 
 	ctor(int m, int n, int ks, int stride, int padding, str init)
 		self.padding=padding
@@ -17,7 +16,6 @@ class Conv2d
 		self.conv = new conv2d(m,n, ks,stride,padding)
 		self.w = new gpu_tensor([m,n,ks,ks],init)
 		self.w.as_weight()
-		self.training=true
 
 	def gpu_tensor forward(gpu_tensor x)
 		int b = x.dims[0], c = x.dims[1], h = x.dims[2], w = x.dims[3]

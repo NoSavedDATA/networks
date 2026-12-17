@@ -8,10 +8,25 @@ class Linear
 		self.w.as_weight()
 	def void eval()
 		self.w.shall_prop = false
+	def void update_bf16_w()
+		if !self.w.ptr_bf16
+			print("W BF16 IS NIL")
+			self.w.type = bf16_t
+			self.w.ptr_bf16 = zeros_bf16_cuda(self.w.dims_prod)
+
+			bf16[] ptr = self.w.ptr_bf16
+			
+			launch [self.m/|8] [256] float_to_bf16_k(
+										self.w.ptr, ptr,
+										self.m, self.n)
+			# cast updates in optimizer
+
 	def gpu_tensor forward(gpu_tensor x)
 		if x.dims[-1]!=self.m
 			print("Error: Linear expected input dim: ", self.m)
 			print("Got")
 			x.print_dims()
 			_quit_()
+		if x.type==bf16_t
+			self.update_bf16_w()
 		return x@self.w

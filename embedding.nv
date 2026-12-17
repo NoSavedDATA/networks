@@ -1,0 +1,92 @@
+
+kernel void embedding_k(bf16[] Y, float[] X, float[] C,
+						int B, int V, int D)
+	var x = layout<float, B>(X)
+	var c = layout<float, V, D>(C)
+	var yB = layout<bf16, B, D>(Y)
+
+	int b_idx = bx*warps + warp 
+
+	if b_idx>=B
+		return
+
+	var y = yB{b_idx}
+
+
+	int cols = D /| 32
+
+	[0..cols] i
+		int col = i*32 + lane
+		if col<D
+			y[col] = __float_to_bf16(c[to_int(x[b_idx]),col])
+	
+
+
+kernel void embedding_backward_k(float[] X, float[] DW, bf16[] DY,
+						int B, int V, int D)
+	var x = layout<float, B>(X)
+	var dw = layout<float, V, D>(DW)
+	var dyB = layout<bf16, B, D>(DY)
+
+	int b_idx = bx*warps + warp 
+
+	if b_idx>=B
+		return
+
+	var dy = dyB{b_idx}
+
+	int cols = D /| 32
+
+	[0..cols] i
+		int col = i*32 + lane
+		if col<D
+			float _dy = dy[col]
+			atomicAdd(dw offby to_int(x[b_idx])*D + col, _dy)
+
+
+
+class Embedding
+	int vocab_size, hiddens
+	gpu_tensor w
+
+	ctor(int vocab_size, int hiddens, str init)
+		self.vocab_size = vocab_size
+		self.hiddens = hiddens
+		self.w = new gpu_tensor([vocab_size,hiddens], init)
+		self.w.as_weight()
+
+	def gpu_tensor forward(gpu_tensor x)
+		array<int> dims = x.dims.copy()
+		int bs = dims reduce *
+		dims.append(self.hiddens)
+
+		int warps = 8
+		var ret = own gpu_tensor(dims, "bf16")
+
+		launch [bs/|warps] [32*warps] embedding_k(ret.ptr_bf16, x.ptr,
+					self.w.ptr, bs,
+					self.vocab_size, self.hiddens)
+
+		bool shall_prop = x.shall_prop or self.w.shall_prop
+		ret.shall_prop = shall_prop
+		if shall_prop
+			&backprop.register_module([x,self.w], [ret],
+									  self, "embedding")
+		return ret
+
+	def void backprop(array<gpu_tensor> inp, array<gpu_tensor> out)
+		var x = inp[0]
+		var y = out[0]
+
+		int bs = x.dims reduce *
+		int warps = 8
+
+		launch [bs/|warps] [32*warps] embedding_backward_k(
+					x.ptr, self.w.getd(),
+					y.getd_bf16(),
+					bs,
+					self.vocab_size, self.hiddens)
+
+
+def int Embedding_backward(array<gpu_tensor> inp, array<gpu_tensor> out, Embedding y)
+	y.backprop(inp, out)

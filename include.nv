@@ -1,8 +1,12 @@
 proto float[] conv2d_forward(conv2d, float[], float[], int, int, int)
 
 import frost
+import layer_norm
+import rope
 import linear
+import embedding
 import conv
+import flash_attn
 import conv_scratch
 import avgpool2d
 import batchnorm2d
@@ -12,4 +16,7 @@ def int networks_prebuild()
 	&backprop.backs["convscratch"] = ConvScratch_backward
 	&backprop.backs["avgpool2d"] = AvgPool2d_backward
 	&backprop.backs["batchnorm2d"] = BatchNorm2d_backward
-
+	&backprop.backs["embedding"] = Embedding_backward
+	&backprop.backs["causal_attn"] = CausalAttention_backward
+	&backprop.backs["layernorm"] = LayerNorm_backward
+	# &backprop.backs["rope"] = RoPE_backward

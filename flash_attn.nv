@@ -1,0 +1,2147 @@
+
+gpu float warpSum_float(float val)
+	val += shfl_sync(val, 16)
+	val += shfl_sync(val, 8)
+	val += shfl_sync(val, 4)
+	val += shfl_sync(val, 2)
+	val += shfl_sync(val, 1)
+	return val
+
+gpu bf16 warpSum_bf16(bf16 val)
+	val += shfl_sync(val, 16)
+	val += shfl_sync(val, 8)
+	val += shfl_sync(val, 4)
+	val += shfl_sync(val, 2)
+	val += shfl_sync(val, 1)
+	return val
+
+	
+gpu float warpMax_float(float val)
+	val = max(val, shfl_sync(val, 16))
+	val = max(val, shfl_sync(val, 8))
+	val = max(val, shfl_sync(val, 4))
+	val = max(val, shfl_sync(val, 2))
+	val = max(val, shfl_sync(val, 1))
+	return val
+
+gpu float float_buffer_gpu_reduce_add(float[] x)
+	return warpSum_float(x[tx])
+
+
+kernel void sync_dQ_k(bf16[] DX, float[] DQ,
+				int B, int N, int D)
+	var dxB = layout<bf16, B, N, 3, D>(DX)
+	var dqB = layout<float, B, N, D>(DQ)
+
+	var dx = dxB{bx}
+	var dq = dqB{bx}
+
+	int iters = N /| warps
+	int col_tiles = D /| 32
+	[0..iters,0..col_tiles] row_offset, col_offset
+		int row = row_offset*warps + warp
+		int col = col_offset*32 + lane
+		if row < N and col < D
+			dx[row,0,col] = dq[row,col]
+	syncthreads()
+
+
+gpu void mma_tile64_acc_atomic(
+			layout<bf16,m,n,smem> x, layout<bf16,m,dd,h,n> y,
+			layout<float,m,h,n> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row_a = wx * 16 + (lane // 2)
+		int cp_col_a = k_tile * 16 + (lane % 2) * 8
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, 0, 0, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row, col})
+
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			atomicAdd(z offby global_row*n*h + global_col, c[i, j, k])
+
+	syncthreads()
+
+
+gpu void mma_tile64_acc(
+			layout<bf16,m,n,smem> x, layout<bf16,m,dd,n> y,
+			layout<bf16,m,dd,n> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row_a = wx * 16 + (lane // 2)
+		int cp_col_a = k_tile * 16 + (lane % 2) * 8
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, 0, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row, col})
+
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, 0, global_col] += c[i, j, k]
+
+	syncthreads()
+
+
+
+gpu void mma_tile64_acc(
+			layout<bf16,m,n,smem> x, layout<bf16,m,dd,h,n> y,
+			layout<float,m,n,smem> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row_a = wx * 16 + (lane // 2)
+		int cp_col_a = k_tile * 16 + (lane % 2) * 8
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, 0,0, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row, col})
+
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, global_col] += c[i, j, k]
+
+	syncthreads()
+
+
+gpu void mma_tile64_acc(
+			layout<bf16,m,n,smem> x, layout<bf16,m,dd,n> y,
+			layout<float,m,n,smem> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row_a = wx * 16 + (lane // 2)
+		int cp_col_a = k_tile * 16 + (lane % 2) * 8
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, 0, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row, col})
+
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, global_col] += c[i, j, k]
+
+	syncthreads()
+
+
+gpu void mma_tile64_acc(
+			layout<bf16,m,n,smem> x, layout<bf16,m,n> y,
+			layout<float,m,dd,n> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row_a = wx * 16 + (lane // 2)
+		int cp_col_a = k_tile * 16 + (lane % 2) * 8
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row, col})
+
+		# [0..p_tiles] i
+		# 	int row = (wy*p_tiles+i)*8+lane%8
+		# 	int col = ((lane//8)%2)*8
+		# 	ldmatrix_x2(
+		# 			b{i,0},
+		# 			smem_b{row, col})
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, 0, global_col] += c[i, j, k]
+
+	syncthreads()
+
+
+
+
+gpu void mma_tile64(
+			layout<bf16,m,n,smem> x, layout<bf16,m,dd,n> y,
+			layout<float,m,n,smem> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row_a = wx * 16 + (lane // 2)
+		int cp_col_a = k_tile * 16 + (lane % 2) * 8
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, 0, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row, col})
+
+		# [0..p_tiles] i
+		# 	int row = (wy*p_tiles+i)*8+lane%8
+		# 	int col = ((lane//8)%2)*8
+		# 	ldmatrix_x2(
+		# 			b{i,0},
+		# 			smem_b{row, col})
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, global_col] = c[i, j, k]
+
+	syncthreads()
+
+
+gpu void mma_tile64_acc(
+			layout<bf16,m,n,smem> x, layout<bf16,m,dd,n> y,
+			layout<float,m,dd,n> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row_a = wx * 16 + (lane // 2)
+		int cp_col_a = k_tile * 16 + (lane % 2) * 8
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, 0, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row, col})
+
+		# [0..p_tiles] i
+		# 	int row = (wy*p_tiles+i)*8+lane%8
+		# 	int col = ((lane//8)%2)*8
+		# 	ldmatrix_x2(
+		# 			b{i,0},
+		# 			smem_b{row, col})
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, 0, global_col] += c[i, j, k]
+
+	syncthreads()
+
+
+gpu void mma_tile64_AT_acc(
+			layout<bf16,m,n,smem> x, layout<bf16,m,dd,h,n> y,
+			layout<bf16,m,dd,h,n> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n_tile//16] k_tile
+		int cp_row_a = k_tile * 16 + (lane // 2) 
+		int cp_col_a = wx * 16 + (lane % 2) * 8  
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, 0,0, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx * m_tiles + i) * 16 + (lane % 8) + (lane // 16) * 8
+			int col = ((lane // 8) % 2) * 8
+			ldmatrix_x4T(
+				a{i,0},
+				smem_a{0, row, col})
+
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, 0,0, global_col] += c[i, j, k]
+
+	syncthreads()
+
+
+gpu void mma_tile64_AT_acc(
+			layout<bf16,m,n,smem> x, layout<bf16,m,dd,n> y,
+			layout<bf16,m,dd,n> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n_tile//16] k_tile
+		int cp_row_a = k_tile * 16 + (lane // 2) 
+		int cp_col_a = wx * 16 + (lane % 2) * 8  
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, 0, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx * m_tiles + i) * 16 + (lane % 8) + (lane // 16) * 8
+			int col = ((lane // 8) % 2) * 8
+			ldmatrix_x4T(
+				a{i,0},
+				smem_a{0, row, col})
+
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, 0, global_col] += c[i, j, k]
+
+	syncthreads()
+
+
+gpu void mma_tile64_AT_acc(
+			layout<bf16,m,n,smem> x, layout<bf16,m,h,n> y,
+			layout<bf16,m,dd,h,n> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n_tile//16] k_tile
+		int cp_row_a = k_tile * 16 + (lane // 2) 
+		int cp_col_a = wx * 16 + (lane % 2) * 8  
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, 0, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx * m_tiles + i) * 16 + (lane % 8) + (lane // 16) * 8
+			int col = ((lane // 8) % 2) * 8
+			ldmatrix_x4T(
+				a{i,0},
+				smem_a{0, row, col})
+
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, 0,0, global_col] += c[i, j, k]
+
+	syncthreads()
+
+
+gpu void mma_tile64_AT_acc(
+			layout<bf16,m,n,smem> x, layout<bf16,m,n> y,
+			layout<bf16,m,dd,n> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n_tile//16] k_tile
+		int cp_row_a = k_tile * 16 + (lane // 2) 
+		int cp_col_a = wx * 16 + (lane % 2) * 8  
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx * m_tiles + i) * 16 + (lane % 8) + (lane // 16) * 8
+			int col = ((lane // 8) % 2) * 8
+			ldmatrix_x4T(
+				a{i,0},
+				smem_a{0, row, col})
+
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, 0, global_col] += c[i, j, k]
+
+	syncthreads()
+
+
+gpu void mma_tile64_AT_acc(
+			layout<bf16,m,n,smem> x, layout<bf16,m,n> y,
+			layout<float,m,dd,n> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row_a = k_tile * 16 + (lane // 2) 
+		int cp_col_a = wx * 16 + (lane % 2) * 8  
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx * m_tiles + i) * 16 + (lane % 8) + (lane // 16) * 8
+			int col = ((lane // 8) % 2) * 8
+			ldmatrix_x4T(
+				a{i,0},
+				smem_a{0, row, col})
+
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, 0, global_col] += c[i, j, k]
+
+	syncthreads()
+
+gpu void mma_tile64_AT_acc(
+			layout<bf16,m,n,smem> x, layout<bf16,m,dd,n> y,
+			layout<float,m,dd,n> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row_a = k_tile * 16 + (lane // 2) 
+		int cp_col_a = wx * 16 + (lane % 2) * 8  
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, 0, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx * m_tiles + i) * 16 + (lane % 8) + (lane // 16) * 8
+			int col = ((lane // 8) % 2) * 8
+			ldmatrix_x4T(
+				a{i,0},
+				smem_a{0, row, col})
+
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, 0, global_col] += c[i, j, k]
+
+	syncthreads()
+
+
+
+gpu void mma_tile64(
+			layout<bf16,m,n,smem> x, layout<bf16,m,n> y,
+			layout<float,m,n,smem> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row_a = wx * 16 + (lane // 2)
+		int cp_col_a = k_tile * 16 + (lane % 2) * 8
+		smem_copy16(smem_a{256,8}(wx, lane), x{cp_row_a, cp_col_a})
+
+		int cp_row_b = k_tile * 16 + (lane // 2)
+		int cp_col_b = wx * 16 + (lane % 2) * 8
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row_b, cp_col_b})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row, col})
+
+		# [0..p_tiles] i
+		# 	int row = (wy*p_tiles+i)*8+lane%8
+		# 	int col = ((lane//8)%2)*8
+		# 	ldmatrix_x2(
+		# 			b{i,0},
+		# 			smem_b{0,row, col})
+		[0..p_tiles] i
+			int row = (wy * p_cp_tiles + i // 2) * 16 + (lane % 16)
+			int col = (i % 2) * 8
+			ldmatrix_x2T(
+				b{i,0},
+				smem_b{0,row, col})
+
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, global_col] = c[i, j, k]
+
+	syncthreads()
+
+
+
+gpu void mma_tile64(
+			layout<bf16,m,dd,h,n> x, layout<bf16,m,dd,h,n> y,
+			layout<float,m,n,smem> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row = wx * 16 + (lane // 2)
+		int cp_col = k_tile * 16 + (lane % 2) * 8
+
+		cp_async16(smem_a{256,8}(wx, lane), x{cp_row, 0, 0, cp_col})
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row, 0, 0, cp_col})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row,col})
+
+		[0..p_tiles] i
+			int row = (wy*p_tiles+i)*8+lane%8
+			int col = ((lane//8)%2)*8
+			ldmatrix_x2(
+					b{i,0},
+					smem_b{0,row,col})
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, global_col] = c[i, j, k]
+
+	syncthreads()
+
+
+
+gpu void mma_tile64(
+			layout<bf16,m,dd,n> x, layout<bf16,m,dd,n> y,
+			layout<float,m,n,smem> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row = wx * 16 + (lane // 2)
+		int cp_col = k_tile * 16 + (lane % 2) * 8
+
+		cp_async16(smem_a{256,8}(wx, lane), x{cp_row, 0, cp_col})
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row, 0, cp_col})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row,col})
+
+		[0..p_tiles] i
+			int row = (wy*p_tiles+i)*8+lane%8
+			int col = ((lane//8)%2)*8
+			ldmatrix_x2(
+					b{i,0},
+					smem_b{0,row,col})
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, global_col] = c[i, j, k]
+
+	syncthreads()
+
+
+gpu void mma_tile64(
+			layout<bf16,m,h,n> x, layout<bf16,m,dd,h,n> y,
+			layout<bf16,m,n,smem> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row = wx * 16 + (lane // 2)
+		int cp_col = k_tile * 16 + (lane % 2) * 8
+
+		cp_async16(smem_a{256,8}(wx, lane), x{cp_row, 0, cp_col})
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row, 0,0, cp_col})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row,col})
+
+		[0..p_tiles] i
+			int row = (wy*p_tiles+i)*8+lane%8
+			int col = ((lane//8)%2)*8
+			ldmatrix_x2(
+					b{i,0},
+					smem_b{0,row,col})
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, global_col] = __float_to_bf16(c[i,j,k])
+
+	syncthreads()
+
+
+gpu void mma_tile64(
+			layout<bf16,m,n> x, layout<bf16,m,dd,n> y,
+			layout<bf16,m,n,smem> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row = wx * 16 + (lane // 2)
+		int cp_col = k_tile * 16 + (lane % 2) * 8
+
+		cp_async16(smem_a{256,8}(wx, lane), x{cp_row, cp_col})
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row, 0, cp_col})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row,col})
+
+		[0..p_tiles] i
+			int row = (wy*p_tiles+i)*8+lane%8
+			int col = ((lane//8)%2)*8
+			ldmatrix_x2(
+					b{i,0},
+					smem_b{0,row,col})
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, global_col] = __float_to_bf16(c[i,j,k])
+
+	syncthreads()
+
+
+
+
+gpu void mma_tile64(
+			layout<bf16,m,n> x, layout<bf16,m,n> y,
+			layout<float,m,n,smem> z
+		)
+
+	int wx = warp
+	int wy = 0
+
+	var smem_a = layout<bf16,1,64,16,smem>()
+	var smem_b = layout<bf16,1,64,16,smem>()
+
+
+	int m_tiles = 1
+	int p_tiles = 8
+
+	var c = layout<float,1,8,4>(0)
+
+	int m_cp_tiles = 1
+	int p_cp_tiles = 1
+
+	var a = layout<int,1,4>()
+	var b = layout<int,8,2>()
+
+	[0..n//16] k_tile
+		int cp_row = wx * 16 + (lane // 2)
+		int cp_col = k_tile * 16 + (lane % 2) * 8
+
+		cp_async16(smem_a{256,8}(wx, lane), x{cp_row, cp_col})
+		cp_async16(smem_b{256,8}(wx, lane), y{cp_row, cp_col})
+
+
+		cp_commit_group()
+		cp_wait_group(0)
+
+		syncthreads()
+
+		[0..m_tiles] i
+			int row = (wx*m_tiles+i)*16+lane%16
+			int col = lane//16*8
+			ldmatrix_x4(
+					a{i,0},
+					smem_a{0,row,col})
+
+		[0..p_tiles] i
+			int row = (wy*p_tiles+i)*8+lane%8
+			int col = ((lane//8)%2)*8
+			ldmatrix_x2(
+					b{i,0},
+					smem_b{0,row,col})
+
+		[0..m_tiles, 0..p_tiles] i, j
+			mma_16x8x16(c{i,j,0},
+						a{i,0},
+						b{j,0})
+
+		syncthreads()
+
+	
+	[0..m_tiles, 0..p_tiles, 0..4] i, j, k
+		int global_row = (wx * m_tiles + i) * 16 + (lane // 4) + (k // 2) * 8
+		int global_col = (wy * p_tiles + j) * 8  + (lane % 4) * 2 + (k % 2)
+
+		if global_row<m_tile and global_col<n_tile
+			z[global_row, global_col] = c[i, j, k]
+
+	syncthreads()
+
+
+gpu void dimmax(layout<float,m,n,smem> x, layout<float,m,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters] row_offset
+		int row = row_offset*warps + warp
+		if row < m_tile
+			float _max = -inf
+			[0..col_tiles] col_offset
+				int col = col_offset*32 + tx%32
+				float val = -inf
+				if col < n_tile
+					val = x[row,col]
+				float warpmax = warpMax_float(val)
+				_max = max(_max, warpmax)
+
+			y[row] = _max
+	syncthreads()
+
+
+gpu void dimsum(layout<float,m,n,smem> x, layout<float,m,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters] row_offset
+		int row = row_offset*warps + warp
+		if row < m_tile
+			float _sum = 0
+			[0..col_tiles] col_offset
+				int col = col_offset*32 + tx%32
+				float val = 0
+				if col < n_tile
+					val = x[row,col]
+				_sum += warpSum_float(val)
+
+			y[row] = _sum
+	syncthreads()
+
+
+
+gpu void +(layout<float,m> x, layout<float,m,smem> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = x[idx] + y[idx]
+	syncthreads()
+
+
+gpu void +(layout<float,h,m> x, layout<float,m,smem> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[0,idx] = x[0,idx] + y[idx]
+	syncthreads()
+
+gpu void +(layout<float,m,smem> x, layout<float,m> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = x[idx] + y[idx]
+	syncthreads()
+
+gpu void +(layout<float,m,smem> x, layout<float,m,smem> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = x[idx] + y[idx]
+	syncthreads()
+
+
+
+gpu void -(layout<float,m,smem> x, layout<float,m,smem> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = x[idx] - y[idx]
+	syncthreads()
+
+
+gpu void -(layout<float,m,n,smem> x, layout<float,m,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters] row_offset
+		[0..col_tiles] col_offset
+			int row = row_offset*warps + warp
+			int col = col_offset*32 + tx%32
+			if row < m_tile and col < n_tile
+				x[row,col] = x[row,col] - y[row]
+	syncthreads()
+
+
+gpu void /(layout<float,m,n> x, layout<float,p,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters] row_offset
+		[0..col_tiles] col_offset
+			int row = row_offset*warps + warp
+			int col = col_offset*32 + tx%32
+			if row < m_tile and col < n_tile
+				x[row,col] = x[row,col] / y[row]
+	syncthreads()
+
+gpu void /(layout<float,m,n,smem> x, layout<float,p,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters] row_offset
+		[0..col_tiles] col_offset
+			int row = row_offset*warps + warp
+			int col = col_offset*32 + tx%32
+			if row < m_tile and col < n_tile
+				x[row,col] = x[row,col] / y[row]
+	syncthreads()
+
+
+
+gpu void *(layout<float,m,n,smem> x, layout<float,p,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters] row_offset
+		[0..col_tiles] col_offset
+			int row = row_offset*warps + warp
+			int col = col_offset*32 + lane
+			if row < m_tile and col < n_tile
+				x[row,col] = x[row,col] * y[row]
+	syncthreads()
+
+
+
+gpu void *(layout<float,m,smem> x, layout<float,n,smem> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = x[idx] * y[idx]
+	syncthreads()
+
+
+gpu void *(layout<float,m,n,smem> x, float y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters] row_offset
+		[0..col_tiles] col_offset
+			int row = row_offset*warps + warp
+			int col = col_offset*32 + lane
+			if row < m_tile and col < n_tile
+				x[row,col] *= y
+	syncthreads()
+
+gpu void *(layout<bf16,m,n,smem> x, float y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters] row_offset
+		int row = row_offset*warps + warp
+		[0..col_tiles] col_offset
+			int col = col_offset*32 + lane
+			if row < m_tile and col < n_tile
+				x[row,col] = x[row,col] * y
+	syncthreads()
+
+
+
+gpu void *(layout<float,m,n> x, layout<float,p,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters] row_offset
+		int row = row_offset*warps + warp
+		[0..col_tiles] col_offset
+			int col = col_offset*32 + tx%32
+			if row < m_tile and col < n_tile
+				x[row,col] = x[row,col] * y[row]
+	syncthreads()
+
+
+gpu void layout_sub(layout<float,m,n,smem> x, layout<float,m,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters] row_offset
+		[0..col_tiles] col_offset
+			int row = row_offset*warps + warp
+			int col = col_offset*32 + lane
+			if row < m_tile and col < n_tile
+				x[row,col] = x[row,col] - y[row]
+	syncthreads()
+
+gpu void layout_sub(layout<bf16,m,n,smem> x, layout<bf16,m,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters] row_offset
+		[0..col_tiles] col_offset
+			int row = row_offset*warps + warp
+			int col = col_offset*32 + lane
+			if row < m_tile and col < n_tile
+				x[row,col] = x[row,col] - y[row]
+	syncthreads()
+
+gpu void layout_sub(layout<float,m,smem> x, layout<float,m,smem> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = x[idx] - y[idx]
+	syncthreads()
+
+gpu void layout_hadamard(layout<bf16,m,n,smem> x, layout<bf16,m,n,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters] row_offset
+		[0..col_tiles] col_offset
+			int row = row_offset*warps + warp
+			int col = col_offset*32 + lane
+			if row < m_tile and col < n_tile
+				x[row,col] *= y[row,col]
+	syncthreads()
+
+
+gpu void layout_exp(layout<float,m,smem> x)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = exp(x[idx])
+	syncthreads()
+
+gpu void layout_ln(layout<float,m,smem> x)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = ln(x[idx])
+	syncthreads()
+
+
+gpu void layout_exp(layout<float,m,n,smem> x)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters, 0..col_tiles] row_offset, col_offset
+		int row = row_offset*warps + warp
+		int col = col_offset*32 + tx%32
+		if row < m_tile and col < n_tile
+			x[row,col] = exp(x[row,col])
+	syncthreads()
+
+
+gpu void layout_max(layout<float,m,smem> x, layout<float,m,smem> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = max(x[idx],y[idx])
+	syncthreads()
+
+
+
+gpu void layout_copy(layout<float,m,smem> x, layout<float,m,smem> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = y[idx]
+	syncthreads()
+
+
+gpu void layout_copy(layout<float,m> x, layout<float,m,smem> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = y[idx]
+	syncthreads()
+
+
+gpu void layout_copy(layout<float,h,m> x, layout<float,m,smem> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[0,idx] = y[idx]
+	syncthreads()
+
+
+gpu void layout_copy(layout<float,m,smem> x, layout<float,n,h> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = y[0,idx]
+	syncthreads()
+
+
+gpu void layout_copy(layout<float,m,smem> x, layout<float,n> y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = y[idx]
+	syncthreads()
+
+
+gpu void layout_copy(layout<bf16,m,h,n> x, layout<float,m,n,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters,0..col_tiles] row_offset, col_offset
+		int row = row_offset*warps + warp
+		int col = col_offset*32 + lane
+		if row < m_tile and col < n_tile
+			x[row,0,col] = y[row,col]
+	syncthreads()
+
+
+gpu void layout_copy(layout<bf16,m,n> x, layout<float,m,n,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters,0..col_tiles] row_offset, col_offset
+		int row = row_offset*warps + warp
+		int col = col_offset*32 + lane
+		if row < m_tile and col < n_tile
+			x[row,col] = y[row,col]
+	syncthreads()
+
+
+gpu void layout_copy(layout<float,m,n,smem> x, layout<float,m,n,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters,0..col_tiles] row_offset, col_offset
+		int row = row_offset*warps + warp
+		int col = col_offset*32 + tx%32
+		if row < m_tile and col < n_tile
+			x[row,col] = y[row,col]
+	syncthreads()
+
+
+gpu void layout_copy(layout<bf16,m,n,smem> x, layout<float,m,n,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters,0..col_tiles] row_offset, col_offset
+		int row = row_offset*warps + warp
+		int col = col_offset*32 + tx%32
+		if row < m_tile and col < n_tile
+			x[row,col] = __float_to_bf16(y[row,col])
+	syncthreads()
+
+gpu void layout_copy(layout<bf16,m,n,smem> x, layout<float,m,n> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters,0..col_tiles] row_offset, col_offset
+		int row = row_offset*warps + warp
+		int col = col_offset*32 + tx%32
+		if row < m_tile and col < n_tile
+			x[row,col] = __float_to_bf16(y[row,col])
+	syncthreads()
+
+
+gpu void layout_copy(layout<float,m,n,smem> x, layout<bf16,m,n,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters,0..col_tiles] row_offset, col_offset
+		int row = row_offset*warps + warp
+		int col = col_offset*32 + tx%32
+		if row < m_tile and col < n_tile
+			x[row,col] = __bf16_to_float(y[row,col])
+	syncthreads()
+
+
+gpu void layout_set(layout<float,m,smem> x, float y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = y
+	syncthreads()
+
+gpu void layout_set(layout<float,m,smem> x, int y)
+	int iters = m_tile /| tN
+	[0..iters] row_offset
+		int idx = row_offset*tN + tx
+		if idx < m_tile
+			x[idx] = y
+	syncthreads()
+
+
+gpu void layout_set(layout<float,m,n,smem> x, int y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+	[0..iters,0..col_tiles] row_offset, col_offset
+		int row = row_offset*warps + warp
+		int col = col_offset*32 + tx%32
+		if row < m_tile and col < n_tile
+			x[row,col] = y
+	syncthreads()
+
+
+
+
+
+gpu void +(layout<float,m,n> x, layout<float,s,n,smem> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+
+	[0..iters] row_offset
+		[0..col_tiles] col_offset
+			int row = row_offset*warps + warp
+			int col = col_offset*32 + tx%32
+			if row < m_tile and col < n_tile
+				x[row,col] = x[row,col] + y[row,col]
+	syncthreads()
+
+
+
+
+gpu void layout_trim_diag(layout<float,m,n,smem> x, float y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+
+	[0..iters] row_offset
+		int row = row_offset*warps + warp
+		[0..col_tiles] col_offset
+			int col = col_offset*32 + lane
+			if row < m_tile and col < n_tile and row < col
+				x[row,col] = y
+	syncthreads()
+
+
+
+gpu void layout_rowsum_hadamard(layout<bf16,m,smem> z,
+					layout<bf16,m,h,n> x,
+					layout<bf16,m,h,n> y)
+	int iters = m_tile /| warps
+	int col_tiles = n_tile /| 32
+
+	[0..iters] row_offset
+		int row = row_offset*warps + warp
+		if row < m_tile
+			float acc = 0
+			[0..col_tiles] col_offset
+				int col = col_offset*32 + lane
+				float prod = 0
+				if col < n_tile
+					float xf = x[row,0,col]
+					float yf = y[row,0,col]
+					prod = xf * yf
+				float _sum = warpSum_float(prod)
+				acc += _sum
+
+			z[row] = __float_to_bf16(acc)
+	syncthreads()
+
+	
+
+
+kernel void causal_attn_kernel(bf16[] X,
+					  bf16[] O, float[] L,
+					  float attn_scale,
+					  int B, int N, int D, int Br, int Bc,
+					  int Tr, int Tc, int HN, int HD)
+	var xB = layout<bf16, B, N, 3, HN, HD>(X)
+	var oB = layout<bf16, B, N, HN, HD>(O)
+	var lB = layout<float, B, HN, N>(L)
+
+	int tr = Tr -1 - bx
+
+	var x = xB{by}
+	var o = oB{by}
+	var l = lB{by}
+
+	int h = bz
+
+
+	var Sij = layout<float,Br,Bc,smem>()
+	var Pij = layout<bf16,Br,Bc,smem>()
+
+	var PV = layout<float,64,HD,smem>(0)
+
+	var m_prev = layout<float,Br,smem>(-finf)
+	var l_prev = layout<float,Br,smem>(0)
+	var m_i = layout<float,Br,smem>(-finf)
+	var l_i = layout<float,Br,smem>(0)
+	var l_i_aux = layout<float,Br,smem>(0)
+
+	var Sij_rowmax = layout<float,64,smem>(-finf)
+	var Sij_rowsum = layout<float,64,smem>(0)
+
+	l_i.set(0.0)
+	m_i.set(-finf)
+	[0..Tc] tc
+		if tc>tr
+			continue
+		l_prev.copy(l_i)
+		m_prev.copy(m_i)
+		mma_tile64(x[Br,1,1,HD](tr,0,h,0),
+				   x[Bc,1,1,HD](tc,1,h,0), Sij)
+		Sij *= attn_scale
+
+		if tr==tc
+			Sij.trim_diag(-finf)
+
+		dimmax(Sij, Sij_rowmax)
+		m_i.max(Sij_rowmax)
+
+		Sij -= m_i
+		Sij.exp()
+
+		l_i.copy(m_prev)
+		l_i -= m_i
+		l_i.exp()
+
+		PV *= l_i
+
+		dimsum(Sij, Sij_rowsum)
+		l_i *= l_prev
+		l_i += Sij_rowsum
+
+		Pij.copy(Sij)
+
+		mma_tile64_acc(Pij,
+				   x[Bc,1,1,HD](tc,2,h,0),
+				   PV)
+
+	PV /= l_i
+	o[64,1,HD](tr,h,0).copy(PV)
+
+	l[1,64](h,tr).copy(m_i)
+	l_i_aux.copy(l_i)
+	l_i_aux.ln()
+	l[1,64](h,tr) += l_i_aux
+
+
+
+
+
+kernel void causal_attn_backward(
+					  bf16[] X,
+					  bf16[] O,
+					  bf16[] DX,
+					  float[] DQ,
+					  bf16[] DO,
+					  float[] L,
+					  float attn_scale,
+					  int B, int N, int D, int Br, int Bc,
+					  int Tr, int Tc, int HN, int HD)
+	var xB = layout<bf16, B, N, 3, HN, HD>(X)
+	var oB = layout<bf16, B, N, HN, HD>(O)
+	var dxB = layout<bf16, B, N, 3, HN, HD>(DX)
+	var dqB = layout<float, B, N, HN, HD>(DQ)
+	var doB = layout<bf16, B, N, HN, HD>(DO)
+	var lB = layout<float, B, HN, N>(L)
+
+	var x = xB{by}
+	var o = oB{by}
+	var dx = dxB{by}
+	var dq = dqB{by}
+	var do = doB{by}
+	var l = lB{by}
+
+	var Sij = layout<float,Br,Bc,smem>()
+	var l_i = layout<float,Br,smem>()
+	var Pij = layout<bf16,Br,Bc,smem>()
+	var D_i = layout<bf16,64,smem>()
+
+	var dP = layout<bf16,64,64,smem>()
+
+	int tc = Tc -1 - bx
+
+	[0..Tr] tr
+		if tc>tr
+			continue
+		l_i.copy(l[1,Br](bz,tr))
+		mma_tile64(x[Br,1,1,HD](tr,0,bz,0),
+				   x[Bc,1,1,HD](tc,1,bz,0), Sij)
+		Sij *= attn_scale
+
+		if tr==tc
+			Sij.trim_diag(-finf)
+
+		Sij -= l_i
+		Sij.exp()
+		Pij.copy(Sij)
+
+		# dV
+		mma_tile64_AT_acc(Pij,
+				   do[Br,1,HD](tr,bz,0),
+				   dx[Bc,1,1,HD](tc,2,bz,0))
+
+
+		mma_tile64(do[Br,1,HD](tr,bz,0),
+				   x[Bc,1,1,HD](tc,2,bz,0),
+				   dP)
+
+		D_i.rowsum_hadamard(do[Br,1,HD](tr,bz,0),
+							o[Br,1,HD](tr,bz,0))
+
+		dP.sub(D_i)
+		dP.hadamard(Pij)
+		dP *= attn_scale
+
+
+		# dQ
+		mma_tile64_acc_atomic(dP,
+				   x[Bc,1,1,HD](tc,1,bz,0),
+				   dq[Br,1,HD](tr,bz,0))
+
+		# dK
+		mma_tile64_AT_acc(dP,
+				   x[Br,1,1,HD](tr,0,bz,0),
+				   dx[Bc,1,1,HD](tc,1,bz,0))
+
+
+	
+
+
+
+class CausalAttention
+	int d_model, head_size, heads
+	float attn_scale
+	Linear w_qkv, w_proj
+	gpu_tensor L
+	ctor(int D)
+		self.d_model = D
+		self.head_size = 64
+		self.heads = D // self.head_size
+		self.w_qkv = new Linear(D,D*3,"gpt")
+		self.w_proj = new Linear(D,D,"gpt")
+		self.attn_scale = 1 / sqrt(self.head_size)
+
+	def gpu_tensor forward(gpu_tensor x, int heads)
+		if x.type!=bf16_t
+			err("flash attn requires bf16 input")
+
+		var s = x
+		x = self.w_qkv.forward(x)
+
+
+		int b=x.dims[0], n = x.dims[-2], d = self.d_model
+
+		gpu_tensor out = own gpu_tensor([b,n,d], "zeros_bf16")
+		if !self.L
+			self.L = new gpu_tensor([b,n,self.heads], "zeros_cache")
+
+
+		int warps = 4
+
+		int Br = 64, Bc = 64
+		int Tr = n /| Br, Tc = n /| Bc
+
+
+		int by = max(1,sm_count /| b)
+
+
+		launch [Tr,b,self.heads] [32*warps] smem_size causal_attn_kernel(
+									  x.ptr_bf16,
+									  out.ptr_bf16, self.L.ptr,
+									  self.attn_scale,
+									  b, n, d, Br, Bc, Tr, Tc,
+									  self.heads, self.head_size) 
+
+
+		bool shall_prop = x.shall_prop or self.w_qkv.w.shall_prop
+		out.shall_prop = shall_prop
+		if shall_prop
+			&backprop.register_module([x,self.w_qkv], [out],
+									  self, "causal_attn")
+
+
+		# Crashing:
+		# var ret = self.w_proj.forward(out) + s
+		# return ret
+
+		var ret = self.w_proj.forward(out)
+		return ret
+
+	def void backprop(array<gpu_tensor> inp, array<gpu_tensor> out)
+		var x = inp[0]
+		var y = out[0]
+		var dx = x.getd_bf16()
+		var dy = y.getd_bf16()
+
+
+		int b=x.dims[0], n = x.dims[-2], d = self.d_model
+
+		int warps = 4
+		int Br = 64, Bc = 64
+		int Tr = n /| Br, Tc = n /| Bc
+
+		var dQ = own gpu_tensor([b,n,d],"zeros_cache")
+
+
+		launch [Tc,b,self.heads] [32*warps] smem_size causal_attn_backward(
+						  x.ptr_bf16,
+						  y.ptr_bf16,
+						  dx,
+						  dQ.ptr,
+						  dy,
+						  self.L.ptr,
+						  self.attn_scale,
+						  b, n, d, Br, Bc, Tr, Tc,
+						  self.heads, self.head_size) 
+
+		launch [b] [1024] smem_size sync_dQ_k(
+						  dx,
+						  dQ.ptr,
+						  b,n,d)
+
+
+
+
+def int CausalAttention_backward(array<gpu_tensor> inp, array<gpu_tensor> out, CausalAttention y)
+	y.backprop(inp, out)
+
+
+class TransformerFFN
+	int d_model
+	Linear l1, proj
+	ctor(int D)
+		self.d_model = D
+		self.l1 = new Linear(D,D*4,"gpt")
+		self.proj = new Linear(D*4,D,"gpt")
+	def gpu_tensor forward(gpu_tensor x)
+		x = self.l1.forward(x)
+		x = relu(x)
+		x = self.proj.forward(x)
+		return x
+
+class TransformerBlock
+	LayerNorm ln1, ln2
+	CausalAttention attn
+	TransformerFFN ffn
+	int d_model
+	ctor(int D)
+		self.d_model = D
+		self.ln1 = new LayerNorm(D, 0.00001)
+		self.ln2 = new LayerNorm(D, 0.00001)
+		self.attn = new CausalAttention(D)
+		self.ffn = new TransformerFFN(D)
+		
+	def gpu_tensor forward(gpu_tensor x)
+		var s = x
+		x = self.ln1.forward(x)
+		x = self.attn.forward(x,1)
+		x = x + s
+		s = x
+		x = self.ln2.forward(x)
+		x = self.ffn.forward(x)
+		x = x + s
+		return x

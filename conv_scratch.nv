@@ -120,7 +120,7 @@ class ConvScratch
 		self.w = new gpu_tensor([m, n, ks, ks], "conv")
 		self.w.as_weight()
 
-	def gpu_tensor forward(gpu_tensor x)
+	def gpu_tensor infer(gpu_tensor x)
 		int b = x.dims[0], c = x.dims[1], h = x.dims[2], w = x.dims[3]
 		if c != self.m
 			print("ConvScratch expects the same amount of dims for input and module")
@@ -133,7 +133,7 @@ class ConvScratch
 		int out_w = (w - self.ks + 2 * self.padding) // self.stride + 1
 		var new_dims = [b, self.n, out_h, out_w]
 
-		gpu_tensor ret = new gpu_tensor(new_dims, "zeros_pool")
+		gpu_tensor ret = own gpu_tensor(new_dims, "zeros_cache")
 		
 		int total_out = b * self.n * out_h * out_w
 		int grid_dim = (total_out + 255) // 256

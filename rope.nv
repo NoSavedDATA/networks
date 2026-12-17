@@ -1,0 +1,146 @@
+kernel void rope_qkv_forward_k(
+			bf16[] X, bf16[] Y,
+			int B, int N, int D, float base
+		)
+	int row = bx
+	if row >= B * N
+		return
+
+	var x = layout<bf16, B, N, 3, D>(X)
+	var y = layout<bf16, B, N, 3, D>(Y)
+
+	int b = row // N
+	int pos = row % N
+
+	int tid = warp * 32 + lane
+	int block_size = 128 # 4 warps
+	int half_d = D // 2
+	int steps = half_d /| block_size
+
+	[0..steps] s
+		int col = s * block_size + tid
+		if col < half_d
+			float freq = 1.0 / pow(base, (2.0 * col) / D)
+			float angle = pos * freq
+			float c = cos(angle)
+			float sn = sin(angle)
+
+			# Rotate Q (index 0)
+			float q0 = x[b, pos, 0, col]
+			float q1 = x[b, pos, 0, col + half_d]
+
+			# y[b, pos, 0, col] = q0 * c - q1 * sn
+			# y[b, pos, 0, col + half_d] = __float_to_bf16(q0 * sn + q1 * c)
+
+			# # Rotate K (index 1)
+			# float k0 = __bf16_to_float(x[b, pos, 1, col])
+			# float k1 = __bf16_to_float(x[b, pos, 1, col + half_d])
+			# y[b, pos, 1, col]          = __float_to_bf16(k0 * c - k1 * sn)
+			# y[b, pos, 1, col + half_d] = __float_to_bf16(k0 * sn + k1 * c)
+
+			# # Pass V (index 2) through unchanged
+			# y[b, pos, 2, col]          = x[b, pos, 2, col]
+			# y[b, pos, 2, col + half_d] = x[b, pos, 2, col + half_d]
+
+
+kernel void rope_qkv_backward_k(
+			bf16[] DX, bf16[] DY,
+			int B, int N, int D, float base
+		)
+	int row = bx
+	if row >= B * N
+		return
+
+	var dx = layout<bf16, B, N, 3, D>(DX)
+	var dy = layout<bf16, B, N, 3, D>(DY)
+
+	int b = row // N
+	int pos = row % N
+
+	int tid = warp * 32 + lane
+	int block_size = 128 # 4 warps
+	int half_d = D // 2
+	int steps = half_d /| block_size
+
+	# [0..steps] s
+	# 	int col = s * block_size + tid
+	# 	if col < half_d
+	# 		float freq = 1.0 / pow(base, (2.0 * col) / D)
+	# 		float angle = pos * freq
+	# 		float c = cos(angle)
+	# 		float sn = sin(angle)
+	#
+	# 		# Inverse rotate dQ (index 0): R(-angle)
+	# 		float dq0 = __bf16_to_float(dy[b, pos, 0, col])
+	# 		float dq1 = __bf16_to_float(dy[b, pos, 0, col + half_d])
+	# 		float gx_q0 = dq0 * c + dq1 * sn
+	# 		float gx_q1 = -dq0 * sn + dq1 * c
+	# 		dx[b, pos, 0, col]          = __float_to_bf16(__bf16_to_float(dx[b, pos, 0, col]) + gx_q0)
+	# 		dx[b, pos, 0, col + half_d] = __float_to_bf16(__bf16_to_float(dx[b, pos, 0, col + half_d]) + gx_q1)
+	#
+	# 		# Inverse rotate dK (index 1): R(-angle)
+	# 		float dk0 = __bf16_to_float(dy[b, pos, 1, col])
+	# 		float dk1 = __bf16_to_float(dy[b, pos, 1, col + half_d])
+	# 		float gx_k0 = dk0 * c + dk1 * sn
+	# 		float gx_k1 = -dk0 * sn + dk1 * c
+	# 		dx[b, pos, 1, col]          = __float_to_bf16(__bf16_to_float(dx[b, pos, 1, col]) + gx_k0)
+	# 		dx[b, pos, 1, col + half_d] = __float_to_bf16(__bf16_to_float(dx[b, pos, 1, col + half_d]) + gx_k1)
+	#
+	# 		# Pass dV (index 2) through unchanged
+	# 		float dv0 = __bf16_to_float(dy[b, pos, 2, col])
+	# 		float dv1 = __bf16_to_float(dy[b, pos, 2, col + half_d])
+	# 		dx[b, pos, 2, col]          = __float_to_bf16(__bf16_to_float(dx[b, pos, 2, col]) + dv0)
+	# 		dx[b, pos, 2, col + half_d] = __float_to_bf16(__bf16_to_float(dx[b, pos, 2, col + half_d]) + dv1)
+	#
+	#
+
+class RoPE
+	int d_model
+	float base
+
+	ctor(int D, float base)
+		self.d_model = D
+		self.base = base # 10000.0 standard
+
+	def gpu_tensor forward(gpu_tensor x)
+		# if x.type != bf16_t
+		# 	err("rope requires bf16 input")
+		#
+		# int b = x.dims[0]
+		# int n = x.dims[-2]
+		# int d = self.d_model
+		# int rows = b * n
+		# int warps = 4
+		#
+		# gpu_tensor out = own gpu_tensor(x.dims.copy(), "zeros_bf16")
+		#
+		# launch [rows] [32 * warps] rope_qkv_forward_k(
+		# 	x.ptr_bf16, out.ptr_bf16,
+		# 	b, n, d, self.base
+		# )
+		#
+		# out.shall_prop = x.shall_prop
+		# if out.shall_prop
+		# 	&backprop.register_module([x], [out], self, "rope")
+
+		return x
+
+	def void backprop(array<gpu_tensor> inp, array<gpu_tensor> out)
+		var x = inp[0]
+		var y = out[0]
+		if !x.shall_prop
+			return
+
+		int b = x.dims[0]
+		int n = x.dims[-2]
+		int d = self.d_model
+		int rows = b * n
+		int warps = 4
+
+		launch [rows] [32 * warps] rope_qkv_backward_k(
+			x.getd_bf16(), y.getd_bf16(),
+			b, n, d, self.base
+		)
+
+def int RoPE_backward(array<gpu_tensor> inp, array<gpu_tensor> out, RoPE y)
+	y.backprop(inp, out)

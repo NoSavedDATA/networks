@@ -1,0 +1,280 @@
+kernel void layernorm_kernel(
+			bf16[] x, float[] gamma, float[] beta,
+			bf16[] out, float[] mean_cache, float[] rstd_cache,
+			int rows, int d, float eps
+		)
+
+	int row = bx
+	if row >= rows
+		return
+
+	int wx = warp
+	int tid = wx * 32 + lane
+	int block_size = 128 # 4 warps
+	int steps = d /| block_size
+
+	var smem = layout<float, 4, smem>()
+
+	int base = row * d
+
+	# 1. Compute mean
+	float local_sum = 0.0
+	[0..steps] s
+		int col = s * block_size + tid
+		if col < d
+			local_sum += __bf16_to_float(x[base + col])
+
+	local_sum = warpSum_float(local_sum)
+	if lane == 0
+		smem[wx] = local_sum
+	syncthreads()
+
+	if wx == 0
+		float val = 0.0
+		if lane < 4
+			val = smem[lane]
+		val = warpSum_float(val)
+		if lane == 0
+			smem[0] = val / d
+	syncthreads()
+
+	float mean = smem[0]
+
+	# 2. Compute variance
+	float local_var = 0.0
+	[0..steps] s
+		int col = s * block_size + tid
+		if col < d
+			float diff = __bf16_to_float(x[base + col]) - mean
+			local_var += diff * diff
+
+	local_var = warpSum_float(local_var)
+	if lane == 0
+		smem[wx] = local_var
+	syncthreads()
+
+	if wx == 0
+		float val = 0.0
+		if lane < 4
+			val = smem[lane]
+		val = warpSum_float(val)
+		if lane == 0
+			smem[0] = rsqrt(val / d + eps)
+	syncthreads()
+
+	float rstd = smem[0]
+
+	if tid == 0
+		mean_cache[row] = mean
+		rstd_cache[row] = rstd
+
+	# 3. Normalize, scale, and shift
+	[0..steps] s
+		int col = s * block_size + tid
+		if col < d
+			float norm = (__bf16_to_float(x[base + col]) - mean) * rstd
+			out[base + col] = __float_to_bf16(norm * gamma[col] + beta[col])
+
+
+kernel void layernorm_backward_wb_kernel(
+			float[] dgamma, float[] dbeta,
+			bf16[] dy, bf16[] x, float[] mean_cache, float[] rstd_cache,
+			int rows, int d
+		)
+
+	int col = bx
+	if col >= d
+		return
+
+	int wx = warp
+	int tid = wx * 32 + lane
+	int block_size = 128 # 4 warps
+	int steps = rows /| block_size
+
+	var smem_dg = layout<float, 4, smem>()
+	var smem_db = layout<float, 4, smem>()
+
+	float local_dg = 0.0
+	float local_db = 0.0
+
+	[0..steps] s
+		int row = s * block_size + tid
+		if row < rows
+			int idx = row * d + col
+			float dy_val = __bf16_to_float(dy[idx])
+			float x_hat = (__bf16_to_float(x[idx]) - mean_cache[row]) * rstd_cache[row]
+			local_db += dy_val
+			local_dg += dy_val * x_hat
+
+	local_dg = warpSum_float(local_dg)
+	local_db = warpSum_float(local_db)
+	if lane == 0
+		smem_dg[wx] = local_dg
+		smem_db[wx] = local_db
+	syncthreads()
+
+	if wx == 0
+		float val_dg = 0.0
+		float val_db = 0.0
+		if lane < 4
+			val_dg = smem_dg[lane]
+			val_db = smem_db[lane]
+		val_dg = warpSum_float(val_dg)
+		val_db = warpSum_float(val_db)
+		if lane == 0
+			dgamma[col] += val_dg
+			dbeta[col] += val_db
+
+
+kernel void layernorm_backward_x_kernel(
+			bf16[] dx,
+			bf16[] dy, bf16[] x, float[] gamma,
+			float[] mean_cache, float[] rstd_cache,
+			int rows, int d
+		)
+
+	int row = bx
+	if row >= rows
+		return
+
+	int wx = warp
+	int tid = wx * 32 + lane
+	int block_size = 128 # 4 warps
+	int steps = d /| block_size
+
+	var smem_c1 = layout<float, 4, smem>()
+	var smem_c2 = layout<float, 4, smem>()
+
+	int base = row * d
+	float mean = mean_cache[row]
+	float rstd = rstd_cache[row]
+
+	# 1. Compute row reductions: sum(dx_hat) and sum(dx_hat * x_hat)
+	float local_c1 = 0.0
+	float local_c2 = 0.0
+
+	[0..steps] s
+		int col = s * block_size + tid
+		if col < d
+			float x_hat = (__bf16_to_float(x[base + col]) - mean) * rstd
+			float dx_hat = __bf16_to_float(dy[base + col]) * gamma[col]
+			local_c1 += dx_hat
+			local_c2 += dx_hat * x_hat
+
+	local_c1 = warpSum_float(local_c1)
+	local_c2 = warpSum_float(local_c2)
+	if lane == 0
+		smem_c1[wx] = local_c1
+		smem_c2[wx] = local_c2
+	syncthreads()
+
+	if wx == 0
+		float val_c1 = 0.0
+		float val_c2 = 0.0
+		if lane < 4
+			val_c1 = smem_c1[lane]
+			val_c2 = smem_c2[lane]
+		val_c1 = warpSum_float(val_c1)
+		val_c2 = warpSum_float(val_c2)
+		if lane == 0
+			smem_c1[0] = val_c1 / d
+			smem_c2[0] = val_c2 / d
+	syncthreads()
+
+	float c1 = smem_c1[0]
+	float c2 = smem_c2[0]
+
+	# 2. Compute dx
+	[0..steps] s
+		int col = s * block_size + tid
+		if col < d
+			float x_hat = (__bf16_to_float(x[base + col]) - mean) * rstd
+			float dx_hat = __bf16_to_float(dy[base + col]) * gamma[col]
+			float grad = rstd * (dx_hat - c1 - x_hat * c2)
+			dx[base + col] = __float_to_bf16(__bf16_to_float(dx[base + col]) + grad)
+
+
+class LayerNorm
+	int d_model
+	float eps
+	gpu_tensor gamma, beta, mean, rstd
+
+	ctor(int D, float eps)
+		self.d_model = D
+		self.eps = eps
+		self.gamma = new gpu_tensor([D], "ones")
+		self.beta = new gpu_tensor([D], "zeros")
+		self.gamma.as_weight()
+		self.beta.as_weight()
+		self.mean=nil
+		self.rstd=nil
+
+
+	def gpu_tensor forward(gpu_tensor x)
+		if x.type != bf16_t
+			err("layernorm requires bf16 input")
+
+		int d = self.d_model
+		int rows = x.dims[:-1] reduce *
+
+		gpu_tensor out = own gpu_tensor(x.dims.copy(), "zeros_bf16")
+
+		if !self.mean
+			self.mean = new gpu_tensor([rows], "zeros_cache")
+			self.rstd = new gpu_tensor([rows], "zeros_cache")
+		else
+			launch [rows/|1024] [1024] smem_size set_kernel(
+										self.mean.ptr,
+										0, rows)
+			launch [rows/|1024] [1024] smem_size set_kernel(
+										self.rstd.ptr,
+										0, rows)
+
+
+		int warps = 4
+
+		launch [rows] [32*warps] smem_size layernorm_kernel(
+									  x.ptr_bf16,
+									  self.gamma.ptr,
+									  self.beta.ptr,
+									  out.ptr_bf16,
+									  self.mean.ptr, self.rstd.ptr,
+									  rows, d, self.eps)
+
+		bool shall_prop = x.shall_prop or self.gamma.shall_prop
+		out.shall_prop = shall_prop
+		if shall_prop
+			&backprop.register_module([x,self.gamma,self.beta], [out],
+							self, "layernorm")
+
+		return out
+	
+	def void backprop(array<gpu_tensor> inp, array<gpu_tensor> out)
+		var x = inp[0]
+		var dy = out[0].getd_bf16()
+		var mean = self.mean
+		var rstd = self.rstd
+
+		var dgamma = self.gamma.getd()
+		var dbeta = self.beta.getd()
+
+		int d = self.d_model
+		int rows = x.dims[:-1] reduce *
+
+		int warps = 4
+
+		launch [d] [32*warps] smem_size layernorm_backward_wb_kernel(
+									  dgamma, dbeta,
+									  dy, x.ptr_bf16, mean.ptr, rstd.ptr,
+									  rows, d)
+
+		if x.shall_prop
+			var dx = x.getd_bf16()
+			launch [rows] [32*warps] smem_size layernorm_backward_x_kernel(
+										  dx,
+										  dy, x.ptr_bf16, self.gamma.ptr,
+										  mean.ptr, rstd.ptr,
+										  rows, d)
+
+def int LayerNorm_backward(array<gpu_tensor> inp, array<gpu_tensor> out, LayerNorm y)
+	y.backprop(inp, out)
