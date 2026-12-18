@@ -10,7 +10,6 @@ class Linear
 		self.w.shall_prop = false
 	def void update_bf16_w()
 		if !self.w.ptr_bf16
-			print("W BF16 IS NIL")
 			self.w.type = bf16_t
 			self.w.ptr_bf16 = zeros_bf16_cuda(self.w.dims_prod)
 
